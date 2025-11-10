@@ -35,6 +35,16 @@ if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.core.sched.output import SchedulerOutput
 
+from .hook import classify_requests, SharedHookState, create_state_getter
+
+class HookState(SharedHookState):
+    def __init__(self):
+        super().__init__()
+        self.forward_profiler = None
+        self.execute_model_first_run = True
+        self.begin_forward_first_run = True
+
+_get_state = create_state_getter(HookState)
 
 class Worker(WorkerBase):
 
@@ -305,8 +315,24 @@ class Worker(WorkerBase):
                 get_pp_group().recv_tensor_dict(
                     all_gather_group=get_tp_group()))
 
-        output = self.model_runner.execute_model(scheduler_output,
-                                                 intermediate_tensors)
+        state = _get_state()
+        request_id_list, request_id_with_iter_list, batch_type = classify_requests(state, scheduler_output)
+        prof_str = os.environ.get("VLLM_PT_PROFILE")
+        if prof_str is not None:
+            batch_type_env, batch_size, iters= prof_str.split("_")
+            if batch_type == batch_type_env and batch_size==scheduler_output.total_num_scheduled_tokens and any(item.get('iter') == iters for item in request_id_with_iter_list):
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA], \
+                     schedule=torch.profiler.schedule(wait=0, warmup=0, active=1, repeat=1),\
+                     on_trace_ready=torch.profiler.tensorboard_trace_handler('./profiler_iter_{}'.format(iters)), \
+                   record_shapes=True, profile_memory=True, with_stack=True) as profiler:
+                    output = self.model_runner.execute_model(scheduler_output)
+                    profiler.step()
+            else:
+                output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        else:
+            output = self.model_runner.execute_model(scheduler_output, intermediate_tensors)
+        #output = self.model_runner.execute_model(scheduler_output,
+        #                                         intermediate_tensors)
         parallel_config = self.vllm_config.parallel_config
         if parallel_config.distributed_executor_backend != "external_launcher" \
             and not get_pp_group().is_last_rank:
